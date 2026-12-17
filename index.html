@@ -1236,6 +1236,58 @@ const QUICK_FIELDS=[
 ];
 function quickDefs(fieldDefs){const o={};QUICK_FIELDS.forEach(q=>{o[q.key]=fieldDefs.find(f=>q.rx.test(String(f.label||"").trim()))||null;});return o;}
 
+// ===== Word search =====
+// Every word you type must appear somewhere: name, category, details, notes
+function normChar(c){return c.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f\u0591-\u05C7]/g,"");}
+function normText(t){return Array.from(String(t||"")).map(normChar).join("");}
+// normalized text + where each normalized letter came from, so marks land on the right letters
+function normMap(t){let n="";const from=[];Array.from(String(t||"")).forEach((c,i)=>{const x=normChar(c);for(let k=0;k<x.length;k++){n+=x[k];from.push(i);}});return{n,from};}
+function searchFields(n,nodes,links,fieldDefs){
+  const f=[{label:"",text:n.name,isName:true}];
+  if(n.type==="person"){
+    links.forEach(l=>{const o=l.source===n.id?l.target:l.target===n.id?l.source:null;const c=o&&nodes.find(x=>x.id===o&&x.type==="category");if(c)f.push({label:"Category",text:c.name});});
+    Object.entries(n.customValues||{}).forEach(([fid,v])=>{if(!v)return;const d=fieldDefs.find(x=>x.id===fid);f.push({label:d?.label||"Detail",text:v});});
+    (n.about||[]).forEach(a=>f.push({label:"About",text:a.text}));
+  }
+  if(n.type==="item"){
+    const def=collectionDef(n.collection);
+    Object.entries(n.fields||{}).forEach(([k,v])=>{if(!v||k==="lat"||k==="lng"||/^https?:/i.test(v))return;const fd=def&&[...def.fixed,...def.optional].find(x=>x.key===k);f.push({label:fd?.label||k,text:v});});
+    (n.about||[]).forEach(a=>f.push({label:"Note",text:a.text}));
+  }
+  return f;
+}
+function runSearch(q,nodes,links,fieldDefs){
+  const words=normText(q).split(/\s+/).filter(Boolean);
+  if(!words.length)return[];
+  const out=[];
+  nodes.forEach(n=>{
+    if(!["person","category","item"].includes(n.type))return;
+    const fields=searchFields(n,nodes,links,fieldDefs);
+    const all=normText(fields.map(x=>x.text).join(" \n "));
+    if(!words.every(w=>all.includes(w)))return;
+    const nameN=normText(n.name);
+    const nameHits=words.filter(w=>nameN.includes(w)).length;
+    // where it matched, when not (only) in the name
+    const hit=fields.find(x=>!x.isName&&words.some(w=>normText(x.text).includes(w)));
+    out.push({node:n,score:(nameHits===words.length?100:nameHits*10)+(nameN.startsWith(words[0])?5:0),hit:nameHits===words.length?null:hit});
+  });
+  return out.sort((a,b)=>b.score-a.score||a.node.name.localeCompare(b.node.name)).slice(0,40);
+}
+// Short piece of text around the match, with the matched words marked
+function Snippet({text,words}){
+  const chars=Array.from(String(text||""));const tm=normMap(chars.join(""));
+  let at=-1;words.forEach(w=>{const i=tm.n.indexOf(w);if(i>=0&&(at<0||tm.from[i]<at))at=tm.from[i];});
+  const start=Math.max(0,at-24),end=Math.min(chars.length,(at<0?0:at)+56);
+  const pc=[...(start>0?["…"]:[]),...chars.slice(start,end),...(end<chars.length?["…"]:[])];
+  const pm=normMap(pc.join(""));const marks=new Array(pc.length).fill(false);
+  words.forEach(w=>{let i=pm.n.indexOf(w);while(i>=0){for(let k=i;k<i+w.length;k++)marks[pm.from[k]]=true;i=pm.n.indexOf(w,i+w.length);}});
+  const piece=pc;
+  const parts=[];let cur="",curM=marks[0];
+  for(let i=0;i<piece.length;i++){if(marks[i]!==curM){parts.push([cur,curM]);cur="";curM=marks[i];}cur+=piece[i];}
+  parts.push([cur,curM]);
+  return <>{parts.map(([x,m],i)=>m?<b key={i} style={{fontWeight:700,color:P.text,background:"#F5D98266",borderRadius:3}}>{x}</b>:<span key={i}>{x}</span>)}</>;
+}
+
 // ===== Collections (Books / Places / Recipes) =====
 const COLLECTIONS_ROOT = {id:"collections",name:"Collections",type:"collection",color:"#BD9CE2",icon:"✦"};
 const COLLECTIONS = [
@@ -1934,7 +1986,9 @@ function MainApp(){
 
   // Breadcrumb = navStack + centerId, all as ids
   const breadcrumb=centerId==="me"?[...navStack,"me"]:[...navStack,centerId];
-  const searchResults=search.trim()?nodes.filter(n=>(n.type==="person"||n.type==="category"||n.type==="item")&&n.name.toLowerCase().includes(search.toLowerCase())):[];
+  const searchWords=normText(search).split(/\s+/).filter(Boolean);
+  const searchHits=search.trim()?runSearch(search,nodes,links,fieldDefs):[];
+  const searchResults=searchHits.map(h=>h.node);
 
   if(loading)return <LoadingScreen/>;
   if(loadError)return <ErrorScreen message={loadError} onRetry={loadData}/>;
@@ -2000,7 +2054,7 @@ function MainApp(){
               {/* Floating search results — appear ABOVE the bar, don't push layout */}
               {searchResults.length>0&&(
                 <div style={{position:"absolute",bottom:"100%",left:0,right:0,marginBottom:6,background:P.surface,border:`1.5px solid ${P.border}`,borderRadius:14,overflow:"hidden",boxShadow:`0 -4px 16px ${P.shadow}`,zIndex:20,maxHeight:240,overflowY:"auto"}}>
-                  {searchResults.map(n=>{
+                  {searchHits.map(({node:n,hit})=>{
                     const isCat=n.type==="category";
                     // For a person, find their parent category to navigate there first
                     const parentLink=!isCat&&links.find(l=>{const other=l.source===n.id?l.target:l.target===n.id?l.source:null;return other&&nodes.find(x=>x.id===other)?.type==="category";});
@@ -2013,15 +2067,18 @@ function MainApp(){
                       else{setActiveCardId(n.id);}
                     }} style={{padding:"11px 16px",borderBottom:`1px solid ${P.borderSoft}`,fontSize:14,cursor:"pointer",display:"flex",alignItems:"center",gap:10,color:P.text,background:P.surface}}>
                       <div style={{width:28,height:28,borderRadius:"50%",background:`${isCat?(n.color||"#A896C8"):personBaseColor(n.id,links,nodes)}25`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:12,fontWeight:700,color:isCat?(n.color||"#A896C8"):personBaseColor(n.id,links,nodes)}}>{n.name[0]}</div>
-                      <div style={{flex:1}}>{n.name}</div>
-                      <span style={{fontSize:11,color:P.muted}}>{n.type==="item"?(collectionDef(n.collection)?.singular||"item"):isCat?"category":"person"}</span>
+                      <div style={{flex:1,minWidth:0}}>
+                        <div dir="auto"><Snippet text={n.name} words={searchWords}/></div>
+                        {hit&&<div dir="auto" style={{fontSize:12,color:P.muted,marginTop:2,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{hit.label}: <Snippet text={hit.text} words={searchWords}/></div>}
+                      </div>
+                      <span style={{fontSize:11,color:P.muted,flexShrink:0}}>{n.type==="item"?(collectionDef(n.collection)?.singular||"item"):isCat?"category":"person"}</span>
                     </div>);
                   })}
                 </div>
               )}
               <div style={{display:"flex",alignItems:"center",gap:8,background:P.surface,border:`1.5px solid ${search?P.selected:P.border}`,borderRadius:16,padding:"8px 14px",boxShadow:`0 1px 6px ${P.shadow}`,transition:"border-color 0.2s"}}>
                 <svg width="15" height="15" viewBox="0 0 15 15" fill="none" style={{flexShrink:0}}><circle cx="6.5" cy="6.5" r="5" stroke={P.muted} strokeWidth="1.6"/><line x1="10.5" y1="10.5" x2="14" y2="14" stroke={P.muted} strokeWidth="1.6" strokeLinecap="round"/></svg>
-                <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search" style={{flex:1,background:"transparent",border:"none",outline:"none",fontSize:14,color:P.text,fontFamily:"inherit"}}/>
+                <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search names, work, notes…" style={{flex:1,background:"transparent",border:"none",outline:"none",fontSize:14,color:P.text,fontFamily:"inherit"}}/>
                 {search&&<button onClick={()=>setSearch("")} style={{background:"none",border:"none",color:P.muted,fontSize:16,cursor:"pointer",padding:0,lineHeight:1}}>✕</button>}
               </div>
             </div>
